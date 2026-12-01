@@ -1002,19 +1002,52 @@ def sse_is_valid(path, today):
 
 
 def write_sse(sse_path, breadth_path=None):
-    """同批次生成上证全量日K（data/sse.json）。..."""
-    bars = fetch_index_bars(lmt=10000)
-    if not bars:
-        raise RuntimeError("上证全量日K抓取为空，拒绝写入 sse.json")
-    # 标的护栏：指数点位量级 + 起点年份。抓成个股（如平安银行 11.71 / 1991-04-03）
-    # 时这里会直接拒绝写入，不再静默产出一条"看起来有数据"的错 K 线。
-    if not (50 < bars[-1]["c"] < 20000):
-        raise RuntimeError(f"上证日K末根收盘 {bars[-1]['c']} 不在指数点位量级，疑似抓错标的，拒绝写入")
-    if bars[0]["d"][:4] > "1992":
-        raise RuntimeError(f"上证日K起点 {bars[0]['d']} 偏晚（应为 1990-12-19 起），疑似抓错标的，拒绝写入")
+    """同批次生成上证全量日K（data/sse.json）。...
+    v642【缺几根跑几根·用户口径】上证与 indices 一视同仁：读旧 sse.json 末日，
+    按 breadth 交易日轴算精确缺口，只抓「缺口+1缓冲」根数；指数不复权、历史
+    无修正风险，增量合并安全，旧历史零改动。首次生成/增量失败/量级异常时
+    自动回退全量 lmt=10000（原行为不变，护栏全保留）。"""
     b_path = breadth_path or os.path.join(os.path.dirname(sse_path), "breadth.json")
     with open(b_path, encoding="utf-8") as f:
-        b_last = json.load(f)["dates"][-1]
+        b_dates = json.load(f)["dates"]
+    b_last = b_dates[-1]
+    _old = None
+    try:
+        with open(sse_path, encoding="utf-8") as f:
+            _old = json.load(f)
+    except Exception:
+        _old = None
+    old_last = (_old or {}).get("dates", [None])[-1] if _old else None
+    incremental = bool(_old and old_last and old_last < b_last)
+    bars = None
+    if incremental:
+        gap = sum(1 for d in b_dates if d > old_last)
+        lmt_i = gap + 2   # 缺口 + 当日快照根 + 1 缓冲（东财日K可能滞后1天）
+        try:
+            bars_raw = fetch_index_bars(lmt=lmt_i)
+            if not bars_raw:
+                log("[v642] 增量抓取返回空（源异常）→ 回退全量重抓")
+            else:
+                # 有返回但过滤后为空 = 东财日K还没落缺口根（正常滞后）：
+                # 当日那根由下方收盘快照 append 补齐，不算失败、不回退。
+                bars = [b for b in bars_raw if b["d"][:10] > old_last]  # 绝不改写历史
+                if bars and not (50 < bars[-1]["c"] < 20000):
+                    log("[v642] 增量末根量级异常 → 回退全量重抓")
+                    bars = None
+                else:
+                    log(f"[v642] 上证增量：旧末日 {old_last}，缺口 {gap}，新根 {len(bars)}（lmt={lmt_i}，缺根由快照补）")
+        except Exception as eInc:
+            log(f"[v642] 增量异常({type(eInc).__name__}:{str(eInc)[:80]}) → 回退全量重抓")
+    if bars is None:
+        bars = fetch_index_bars(lmt=10000)
+        if not bars:
+            raise RuntimeError("上证全量日K抓取为空，拒绝写入 sse.json")
+        # 标的护栏：指数点位量级 + 起点年份。抓成个股（如平安银行 11.71 / 1991-04-03）
+        # 时这里会直接拒绝写入，不再静默产出一条"看起来有数据"的错 K 线。
+        if not (50 < bars[-1]["c"] < 20000):
+            raise RuntimeError(f"上证日K末根收盘 {bars[-1]['c']} 不在指数点位量级，疑似抓错标的，拒绝写入")
+        if bars[0]["d"][:4] > "1992":
+            raise RuntimeError(f"上证日K起点 {bars[0]['d']} 偏晚（应为 1990-12-19 起），疑似抓错标的，拒绝写入")
     # v277：日K未落当天那根时，用 push2 收盘快照补一根，不再等行情源「清算」
     # v277：当日那根一律用收盘快照，不等日K接口，也不等"清算"。
     # 用户口径：「insum 一更新，就从上证抓一个快照过来，两边同步更新」。
@@ -1029,7 +1062,8 @@ def write_sse(sse_path, breadth_path=None):
         # 快照的 OHLCVA，但日期对齐 breadth 交易日 b_last，保证末日护栏通过。
         bar = {k: sp[k] for k in ("o", "c", "h", "l", "v", "a")}
         bar["d"] = b_last
-        if bars[-1]["d"][:10] == b_last:
+        # v642：增量模式下 bars 可能为空（东财日K滞后、当日根等快照补）——判空走 append
+        if bars and bars[-1]["d"][:10] == b_last:
             bars[-1] = bar
             log(f"当日 bar 用收盘快照覆盖（f86 {sp['_ts']}，收 {sp['c']}，"
                 f"快照日 {sp['d']} → 对齐交易日 {b_last}）—— 与 insum 同批同步")
@@ -1044,14 +1078,26 @@ def write_sse(sse_path, breadth_path=None):
         # 若日K末日 != b_last，下面的「上证日K末日 != breadth 交易日」护栏会拒写。
         log(f"收盘快照不可用，to_src 保持 {src}（原因：{why}）；"
             f"若日K末日 != {b_last}，末日护栏将拒绝写入")
-    dates = [b["d"][:10] for b in bars]
+    new_dates = [b["d"][:10] for b in bars]
+    if incremental:
+        # v642 增量合并：旧全量历史 + 新抓根（bars 已过滤 > old_last）
+        dates = list(_old["dates"]) + new_dates
+        o = list(_old["o"]) + [round(b["o"], 2) for b in bars]
+        c = list(_old["c"]) + [round(b["c"], 2) for b in bars]
+        h = list(_old["h"]) + [round(b["h"], 2) for b in bars]
+        l = list(_old["l"]) + [round(b["l"], 2) for b in bars]
+        # 防御：合并后不得有重复日期（有则拒绝，回退全量可修复）
+        if len(dates) != len(set(dates)):
+            raise RuntimeError("v642 增量合并出现重复日期，拒绝写入")
+    else:
+        dates = new_dates
+        o = [round(b["o"], 2) for b in bars]
+        c = [round(b["c"], 2) for b in bars]
+        h = [round(b["h"], 2) for b in bars]
+        l = [round(b["l"], 2) for b in bars]
     last = dates[-1]
     if last != b_last:
         raise RuntimeError(f"上证日K末日 {last} != breadth 交易日 {b_last}，拒绝半新半旧提交")
-    o = [round(b["o"], 2) for b in bars]
-    c = [round(b["c"], 2) for b in bars]
-    h = [round(b["h"], 2) for b in bars]
-    l = [round(b["l"], 2) for b in bars]
     # 日K上游来源（主路径 eastmoney / 回退 tencent-fqkline），便于审计。
     # 不塞进 to_src：to_src 是「末根是否由收盘快照补齐」的既有语义，
     # sse_is_valid() 幂等闸与 test_sse_snapshot.py 都依赖它，改动会破坏护栏。
@@ -1092,6 +1138,35 @@ def write_sse(sse_path, breadth_path=None):
         if not sec or not obj.get("dates"):
             continue
         try:
+            # v642【缺几根跑几根·用户口径】先算该指数缺口：obj_last 之后的 breadth 交易日数。
+            # 已对齐(obj_last==b_last) → 走原快照覆盖路径；缺 1 根 → 原快照/腾讯末根路径；
+            # 缺 >=2 根 → 东财快照只给当日单根不够，直接腾讯 fqkline count=缺口 精确补。
+            obj_last = obj["dates"][-1]
+            gap_i = sum(1 for d in b_dates if d > obj_last)
+            if gap_i >= 2:
+                tx_code = tx_code_for_secid(sec)
+                if not tx_code:
+                    log(f"[v642] {key} 缺 {gap_i} 根但无腾讯代码映射，保留旧数据")
+                    continue
+                txb = fetch_index_bars_tencent(count=gap_i, tx_code=tx_code)
+                add = 0
+                for b3 in txb or []:
+                    d3 = str(b3["d"])[:10]
+                    if not (obj_last < d3 <= b_last):
+                        continue
+                    if not (50 < b3["c"] < 20000):
+                        continue
+                    obj["dates"].append(d3)
+                    obj["o"].append(round(b3["o"], 2)); obj["h"].append(round(b3["h"], 2))
+                    obj["l"].append(round(b3["l"], 2)); obj["c"].append(round(b3["c"], 2))
+                    add += 1
+                if obj["dates"][-1] == b_last:
+                    obj["to"] = b_last; obj["days"] = len(obj["dates"])
+                    n_updated += 1
+                    log(f"[v642] {key} 缺 {gap_i} 根，腾讯 fqkline 精确补 {add} 根至 {b_last}（收 {obj['c'][-1]}）")
+                else:
+                    log(f"[v642] {key} 缺 {gap_i} 根，腾讯只补 {add} 根（至 {obj['dates'][-1]}），保留缺口次日续补")
+                continue
             sp2 = fetch_spot_bar_000001(secid=sec)   # 跟上证同一个快照函数，只是 secid 不同
             ok2, why2 = spot_usable(sp2, b_last)
             bar2 = None
